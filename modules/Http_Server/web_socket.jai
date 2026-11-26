@@ -39,6 +39,11 @@ web_socket_upgrade :: (server: *Http_Server, request: Http_Request) -> error: bo
     client := find_client(server, request.client_id);
     if client == null return true;
 
+    if !can_queue_send_bytes(client, serialized.count) {
+        close(server, client);
+        return true;
+    }
+
     array_add(*client.send_buffer, ..serialized.([] u8));
 
     client.type              = .Web_Socket;
@@ -52,6 +57,15 @@ web_socket_upgrade :: (server: *Http_Server, request: Http_Request) -> error: bo
 web_socket_send :: (server: *Http_Server, client_id: Socket.Socket, data: string, opcode: Web_Socket_Opcode = .TEXT) -> error: bool {
     client := find_client(server, client_id);
     if client == null || client.type != .Web_Socket || client.close_after_send return true;
+
+    header_size := 2 + (ifx data.count <= 125 then 0 else ifx data.count <= 0xFFFF then 2 else 8);
+
+    if !can_queue_send_bytes(client, header_size + data.count) {
+        client.close_after_send = true;
+        close(server, client);
+
+        return true;
+    }
 
     web_socket_write_frame(*client.send_buffer, opcode, data, fin = true);
 
@@ -111,7 +125,7 @@ parse_web_socket_frames :: (server: *Http_Server, client_id: Socket.Socket) {
     t     := client.read_buffer.data + client.read_buffer_offset;
     max_t := client.read_buffer.data + client.read_buffer.count;
 
-    while t + 2 <= max_t {
+    while max_t - t >= 2 {
         start := t;
 
         b0 := t.*;
@@ -152,7 +166,7 @@ parse_web_socket_frames :: (server: *Http_Server, client_id: Socket.Socket) {
         }
 
         if payload_length == 126 {
-            if t + 2 > max_t {
+            if max_t - t < 2 {
                 t = start;
                 break;
             }
@@ -161,7 +175,7 @@ parse_web_socket_frames :: (server: *Http_Server, client_id: Socket.Socket) {
 
             t += 2;
         } else if payload_length == 127 {
-            if t + 8 > max_t {
+            if max_t - t < 8 {
                 t = start;
                 break;
             }
@@ -185,7 +199,7 @@ parse_web_socket_frames :: (server: *Http_Server, client_id: Socket.Socket) {
 
         masking_key: [4] u8;
 
-        if t + 4 > max_t {
+        if max_t - t < 4 {
             t = start;
             break;
         }
@@ -197,7 +211,7 @@ parse_web_socket_frames :: (server: *Http_Server, client_id: Socket.Socket) {
 
         t += 4;
 
-        if t + payload_length > max_t {
+        if max_t - t < payload_length {
             t = start;
             break;
         }

@@ -10,6 +10,8 @@
 GZIP_MIN_BODY_SIZE     :: 256;
 GZIP_COMPRESSION_LEVEL :: ZLib.Z_DEFAULT_COMPRESSION;
 
+MIN_SEND_PROGRESS_BYTES :: 65536;
+
 get_header :: (headers: [] Http_Header, key: string) -> error: bool, string {
     for headers {
         if equal_nocase(it.key, key) return false, it.value;
@@ -273,14 +275,7 @@ send_response :: (server: *Http_Server, response: Http_Response) {
 
     client := find_client(server, response.client_id);
     if client == null {
-        #if OS == .LINUX || OS == .MACOS {
-            if response.file_descriptor != -1 POSIX.close(response.file_descriptor);
-        }
-
-        if response.file.handle {
-            file := response.file;
-            file_close(*file);
-        }
+        close_response_files(response);
 
         return;
     }
@@ -302,6 +297,20 @@ send_response :: (server: *Http_Server, response: Http_Response) {
     }
 
     total_size += "\r\n".count + body.count;
+
+    if !can_queue_send_bytes(client, total_size) {
+        close_response_files(response);
+        close(server, client);
+
+        return;
+    }
+
+    has_pending_send := client.send_buffer.count > client.send_buffer_offset || client.send_file_descriptor != -1 || client.send_file.handle != null;
+
+    if !has_pending_send {
+        client.send_progress_bytes = 0;
+        set_timeout(server, client, 30);
+    }
 
     array_reserve(*client.send_buffer, client.send_buffer.count + total_size);
 
@@ -522,13 +531,20 @@ accept_clients :: (server: *Http_Server) {
             }
 
             LibreSSL.SSL_set_fd(client.ssl, xx client_socket);
+            LibreSSL.ERR_clear_error();
 
             result := LibreSSL.SSL_accept(client.ssl);
+
             if result <= 0 {
                 error := LibreSSL.SSL_get_error(client.ssl, result);
                 if error != LibreSSL.SSL_ERROR_WANT_READ && error != LibreSSL.SSL_ERROR_WANT_WRITE {
+                    client.ssl_fatal_error = true;
+
                     print_ssl_errors();
+                    LibreSSL.ERR_clear_error();
+
                     close(server, client);
+
                     continue;
                 }
             }
@@ -575,33 +591,38 @@ read_from_client :: (server: *Http_Server, client_id: Socket.Socket) -> closed: 
         }
 
         bytes_read := recv(server, client, offset, max);
-        if bytes_read == -1 {
-            error := Socket.get_last_socket_error();
 
+        if bytes_read <= 0 {
             if server.tls {
                 ssl_error := LibreSSL.SSL_get_error(client.ssl, xx bytes_read);
+
                 if ssl_error == {
                     case LibreSSL.SSL_ERROR_WANT_READ;
-                        error = Socket.SOCKET_WOULDBLOCK;
+                        return false;
 
                     case LibreSSL.SSL_ERROR_WANT_WRITE;
                         client.ssl_read_wants_write = true;
                         notify_when_sendable(server, client);
+
                         return false;
+
+                    case;
+                        client.ssl_fatal_error = (ssl_error == LibreSSL.SSL_ERROR_SSL || ssl_error == LibreSSL.SSL_ERROR_SYSCALL);
+
+                        LibreSSL.ERR_clear_error();
+
+                        close(server, client);
+
+                        return true;
                 }
             }
 
-            if error != Socket.SOCKET_WOULDBLOCK {
+            if bytes_read == 0 || Socket.get_last_socket_error() != Socket.SOCKET_WOULDBLOCK {
                 close(server, client);
                 return true;
             }
 
             return false;
-        }
-
-        if bytes_read == 0 {
-            close(server, client);
-            return true;
         }
 
         client.read_buffer.count += bytes_read;
@@ -618,32 +639,68 @@ read_from_client :: (server: *Http_Server, client_id: Socket.Socket) -> closed: 
     return false;
 }
 
-handle_send_failure :: (server: *Http_Server, client: *Http_Client, bytes_sent: int) -> closed: bool {
-    error := Socket.get_last_socket_error();
+close_response_files :: (response: Http_Response) {
+    #if OS == .LINUX || OS == .MACOS {
+        if response.file_descriptor != -1 POSIX.close(response.file_descriptor);
+    }
 
+    if response.file.handle {
+        file := response.file;
+        file_close(*file);
+    }
+}
+
+can_queue_send_bytes :: (client: *Http_Client, additional_bytes: int) -> bool {
+    if MAX_SEND_BUFFER_SIZE <= 0 return true;
+
+    queued := client.send_buffer.count - client.send_buffer_offset;
+    if additional_bytes < 0 || queued >= MAX_SEND_BUFFER_SIZE return false;
+
+    return additional_bytes <= MAX_SEND_BUFFER_SIZE - queued;
+}
+
+record_send_progress :: (server: *Http_Server, client: *Http_Client, bytes_sent: int) {
+    client.send_progress_bytes += bytes_sent;
+
+    if client.send_progress_bytes >= MIN_SEND_PROGRESS_BYTES {
+        client.send_progress_bytes = 0;
+        set_timeout(server, client, 30);
+    }
+}
+
+handle_send_failure :: (server: *Http_Server, client: *Http_Client, bytes_sent: int) -> closed: bool {
     if server.tls {
         ssl_error := LibreSSL.SSL_get_error(client.ssl, xx bytes_sent);
+
         if ssl_error == {
             case LibreSSL.SSL_ERROR_WANT_READ;
                 client.ssl_write_wants_read = true;
 
                 if !client.ssl_read_wants_write do_not_notify_when_sendable(server, client);
 
-                set_timeout(server, client, 30);
-
                 return false;
 
             case LibreSSL.SSL_ERROR_WANT_WRITE;
-                error = Socket.SOCKET_WOULDBLOCK;
+                notify_when_sendable(server, client);
+
+                return false;
+
+            case;
+                client.ssl_fatal_error = (ssl_error == LibreSSL.SSL_ERROR_SSL || ssl_error == LibreSSL.SSL_ERROR_SYSCALL);
+
+                LibreSSL.ERR_clear_error();
+
+                close(server, client);
+
+                return true;
         }
     }
 
-    if error != Socket.SOCKET_WOULDBLOCK {
+    if bytes_sent == 0 || Socket.get_last_socket_error() != Socket.SOCKET_WOULDBLOCK {
         close(server, client);
         return true;
     }
 
-    set_timeout(server, client, 30);
     notify_when_sendable(server, client);
 
     return false;
@@ -671,11 +728,10 @@ send_to_client :: (server: *Http_Server, client_id: Socket.Socket) -> closed: bo
 
     while client.send_buffer.count - client.send_buffer_offset > 0 {
         bytes_sent := send(server, client, client.send_buffer.data + client.send_buffer_offset, client.send_buffer.count - client.send_buffer_offset, send_flags);
-        if bytes_sent == -1 {
-            return handle_send_failure(server, client, bytes_sent);
-        }
+        if bytes_sent <= 0 return handle_send_failure(server, client, bytes_sent);
 
         client.send_buffer_offset += bytes_sent;
+        record_send_progress(server, client, bytes_sent);
     }
 
     if client.send_buffer_offset == client.send_buffer.count {
@@ -695,19 +751,21 @@ send_to_client :: (server: *Http_Server, client_id: Socket.Socket) -> closed: bo
 
                 while client.send_file_offset < client.send_file_end {
                     remaining := client.send_file_end - client.send_file_offset;
-                    offset: s64 = client.send_file_offset;
-                    bytes_sent := linux_sendfile(client.client_id, file_fd, *offset, xx remaining);
 
-                    if bytes_sent == -1 {
-                        return handle_send_failure(server, client, -1);
+                    offset: s64 = client.send_file_offset;
+
+                    bytes_sent := linux_sendfile(client.client_id, file_fd, *offset, xx remaining);
+                    if bytes_sent == -1 return handle_send_failure(server, client, -1);
+
+                    if bytes_sent == 0 {
+                        close(server, client);
+                        return true;
                     }
 
-                    if bytes_sent == 0 break;
-
                     client.send_file_offset = offset;
+                    record_send_progress(server, client, bytes_sent);
 
                     if bytes_sent < remaining {
-                        set_timeout(server, client, 30);
                         notify_when_sendable(server, client);
                         return false;
                     }
@@ -729,16 +787,20 @@ send_to_client :: (server: *Http_Server, client_id: Socket.Socket) -> closed: bo
 
                 while client.send_file_offset < client.send_file_end {
                     remaining := client.send_file_end - client.send_file_offset;
+
                     bytes_sent: s64 = remaining;
+
                     result := Socket.sendfile(file_fd, client.client_id, client.send_file_offset, *bytes_sent, null, 0);
 
                     client.send_file_offset += bytes_sent;
+                    if bytes_sent > 0 record_send_progress(server, client, bytes_sent);
 
-                    if result == -1 {
-                        return handle_send_failure(server, client, -1);
+                    if result == -1 return handle_send_failure(server, client, -1);
+
+                    if bytes_sent == 0 {
+                        close(server, client);
+                        return true;
                     }
-
-                    if bytes_sent == 0 break;
                 }
 
                 if client.send_file_descriptor != -1 {
@@ -768,15 +830,16 @@ send_to_client :: (server: *Http_Server, client_id: Socket.Socket) -> closed: bo
 
                     remaining_data  := buffer.data;
                     remaining_count := bytes_read;
+
                     while remaining_count > 0 {
                         bytes_sent := send(server, client, remaining_data, remaining_count);
-                        if bytes_sent == -1 {
-                            return handle_send_failure(server, client, bytes_sent);
-                        }
+                        if bytes_sent <= 0 return handle_send_failure(server, client, bytes_sent);
 
                         client.send_file_offset += bytes_sent;
                         remaining_data          += bytes_sent;
                         remaining_count         -= bytes_sent;
+
+                        record_send_progress(server, client, bytes_sent);
                     }
                 }
 
@@ -809,15 +872,16 @@ send_to_client :: (server: *Http_Server, client_id: Socket.Socket) -> closed: bo
 
                 remaining_data  := buffer.data;
                 remaining_count := bytes_read;
+
                 while remaining_count > 0 {
                     bytes_sent := send(server, client, remaining_data, remaining_count);
-                    if bytes_sent == -1 {
-                        return handle_send_failure(server, client, bytes_sent);
-                    }
+                    if bytes_sent <= 0 return handle_send_failure(server, client, bytes_sent);
 
                     client.send_file_offset += bytes_sent;
                     remaining_data          += bytes_sent;
                     remaining_count         -= bytes_sent;
+
+                    record_send_progress(server, client, bytes_sent);
                 }
             }
 
@@ -834,6 +898,8 @@ send_to_client :: (server: *Http_Server, client_id: Socket.Socket) -> closed: bo
     }
 
     if !client.ssl_read_wants_write do_not_notify_when_sendable(server, client);
+
+    client.send_progress_bytes = 0;
     set_timeout(server, client, 30);
 
     client.waiting_for_response = false;
@@ -878,6 +944,7 @@ client_can_send :: (server: *Http_Server, client_id: Socket.Socket) -> closed: b
 
 recv :: (server: *Http_Server, client: *Http_Client, buffer: *u8, size: int) -> int {
     if server.tls {
+        LibreSSL.ERR_clear_error();
         return LibreSSL.SSL_read(client.ssl, buffer, xx size);
     }
 
@@ -886,6 +953,7 @@ recv :: (server: *Http_Server, client: *Http_Client, buffer: *u8, size: int) -> 
 
 send :: (server: *Http_Server, client: *Http_Client, buffer: *u8, size: int, flags: s32 = 0) -> int {
     if server.tls {
+        LibreSSL.ERR_clear_error();
         return LibreSSL.SSL_write(client.ssl, buffer, xx size);
     }
 
@@ -971,7 +1039,7 @@ parse_request :: (using client: *Http_Client) -> Parse_Status, Http_Request {
             if content_length != -1 return .ERROR, .{};
 
             content_length=, success:, remainder := string_to_int(header.value, T = u32);
-            if !success || remainder.count > 0 return .ERROR, .{};
+            if !success || remainder.count > 0 || content_length > MAX_REQUEST_SIZE return .ERROR, .{};
         } else if equal_nocase(header.key, "Transfer-Encoding") {
             return .ERROR, .{};
         }
@@ -980,7 +1048,10 @@ parse_request :: (using client: *Http_Client) -> Parse_Status, Http_Request {
     }
 
     if content_length != -1 {
-        if t + content_length > max_t return .INCOMPLETE, .{};
+        header_bytes := t - (client.read_buffer.data + client.read_buffer_offset);
+
+        if content_length > MAX_REQUEST_SIZE - header_bytes return .ERROR, .{};
+        if content_length > max_t - t                       return .INCOMPLETE, .{};
 
         request.body.data  = t;
         request.body.count = content_length;
@@ -1204,7 +1275,11 @@ close :: (server: *Http_Server, client: *Http_Client, now := false) {
     }
 
     if server.tls && client.ssl {
-        LibreSSL.SSL_shutdown(client.ssl);
+        if !client.ssl_fatal_error {
+            LibreSSL.SSL_shutdown(client.ssl);
+            LibreSSL.ERR_clear_error();
+        }
+
         LibreSSL.SSL_free(client.ssl);
     }
 
@@ -1525,13 +1600,50 @@ resolve_path :: (path: string) -> string, success: bool {
 
         return copy_temporary_string(to_string(buffer.data)), true;
     } else {
-        absolute_path, success := get_absolute_path(path);
-        return absolute_path, success;
+        wide_path, conversion_ok := Windows_Utf8.utf8_to_wide(path,, allocator = temp);
+        if !conversion_ok return "", false;
+
+        handle := Windows.CreateFileW(
+            wide_path,
+            0,
+            Windows.FILE_SHARE_READ | Windows.FILE_SHARE_WRITE | Windows.FILE_SHARE_DELETE,
+            null,
+            Windows.OPEN_EXISTING,
+            Windows.FILE_FLAG_BACKUP_SEMANTICS,
+            null,
+        );
+
+        if handle == Windows.INVALID_HANDLE_VALUE return "", false;
+
+        defer Windows.CloseHandle(handle);
+
+        required_chars := Windows.GetFinalPathNameByHandleW(handle, null, 0, 0);
+        if required_chars == 0 return "", false;
+
+        final_path_wide := cast(*u16) alloc(cast(s64) (required_chars + 1) * 2,, temp);
+
+        final_length := Windows.GetFinalPathNameByHandleW(handle, final_path_wide, required_chars + 1, 0);
+        if final_length == 0 || final_length > required_chars return "", false;
+
+        final_path := Windows_Utf8.wide_to_utf8(final_path_wide, length = cast(s32) final_length,, temp);
+
+        if starts_with(final_path, "\\\\?\\UNC\\") {
+            final_path = tprint("\\\\%", advance(final_path, 8));
+        } else if starts_with(final_path, "\\\\?\\") {
+            advance(*final_path, 4);
+        }
+
+        return final_path, true;
     }
 }
 
 is_inside :: (path: string, directory: string) -> bool {
-    if !starts_with(path, directory)                           return false;
+    #if OS == .WINDOWS {
+        if !begins_with_nocase(path, directory) return false;
+    } else {
+        if !starts_with(path, directory) return false;
+    }
+
     if path.count == directory.count                           return true;
     if ends_with(directory, "/") || ends_with(directory, "\\") return true;
 
@@ -1614,6 +1726,8 @@ is_inside :: (path: string, directory: string) -> bool {
     }
 } else {
     resolve_static_file :: (absolute_directory: string, decoded_uri: string) -> error: bool, path: string, file_descriptor: s32, file_size: int {
+        if contains(decoded_uri, ":") return true, "", -1, -1;
+
         path := join(absolute_directory, "/", decoded_uri);
 
         path_is_directory, success := is_directory(path);
@@ -2035,7 +2149,10 @@ serve_static_file_range :: (request: Http_Request, path: string, range: string, 
     if start >= length {
         close_file(file_descriptor, *file);
         response.status = .RANGE_NOT_SATISFIABLE;
+
+        set_header(*response.headers, "Content-Length", "0");
         set_header(*response.headers, "Content-Range", tprint("bytes */%", length));
+
         return response;
     }
 
@@ -2133,14 +2250,16 @@ Http_Client :: struct {
     t:     *u8;
     max_t: *u8;
 
-    read_buffer:        [..] u8;
-    read_buffer_offset: int;
-    send_buffer:        [..] u8;
-    send_buffer_offset: int;
+    read_buffer:         [..] u8;
+    read_buffer_offset:  int;
+    send_buffer:         [..] u8;
+    send_buffer_offset:  int;
+    send_progress_bytes: int;
 
     ssl: *LibreSSL.SSL;
     ssl_read_wants_write: bool;
     ssl_write_wants_read: bool;
+    ssl_fatal_error:      bool;
 
     send_file:            File;
     send_file_descriptor: s32 = -1;
@@ -2306,4 +2425,7 @@ ZLib     :: #import,dir "../ZLib";
 
 #if OS == .WINDOWS {
     #load "windows.jai";
+
+    Windows      :: #import "Windows";
+    Windows_Utf8 :: #import "Windows_Utf8";
 }
