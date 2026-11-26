@@ -6,4 +6,4 @@
 examples/example
 examples/sse
 examples/tls
-examples/ws
+examples/web_socket

@@ -34,7 +34,7 @@ main :: () {
 
             if request.uri == "/stop" quit = true;
 
-            handled, response := http_router_handle_request(*router, request);
+            handled, response := http_router_handle_request(*server, *router, request);
             if !handled response = not_found(request);
 
             send_response(*server, response);

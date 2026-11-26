@@ -43,12 +43,10 @@ main :: () {
 
                     if request.uri == "/stop" quit = true;
 
-                    // @Todo: This should be part of the normal http_router_handle_request and be done automatically.
-                    if !http_router_handle_web_socket(*server, *router, request) {
-                        handled, response := http_router_handle_request(*router, request);
-                        if !handled response = not_found(request);
-                        send_response(*server, response);
-                    }
+                    handled, response := http_router_handle_request(*server, *router, request);
+                    if !handled response = not_found(request);
+
+                    send_response(*server, response);
 
                 case .Web_Socket_Message;
                     message := it.web_socket_message;

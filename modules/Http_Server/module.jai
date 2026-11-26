@@ -377,6 +377,8 @@ wake_up_event_loop :: (server: *Http_Server) {
 }
 
 send_response :: (server: *Http_Server, response: Http_Response) {
+    if response.status == .NONE return;
+
     push_allocator(context.default_allocator);
 
     client := find_client(server, response.client_id);

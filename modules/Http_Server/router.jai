@@ -15,7 +15,10 @@ init :: (router: *Http_Router) {
     remember_allocators(*router.web_socket);
 }
 
-http_router_handle_request :: (router: *Http_Router, request: Http_Request) -> handled: bool, Http_Response {
+http_router_handle_request :: (server: *Http_Server, router: *Http_Router, request: Http_Request) -> handled: bool, Http_Response {
+    handled, response := handle_web_socket_request(server, router, request);
+    if handled return true, response;
+
     routes: [] Http_Route;
 
     if #complete request.method == {
@@ -30,29 +33,9 @@ http_router_handle_request :: (router: *Http_Router, request: Http_Request) -> h
         case .PATCH;   routes = router.patch;
     }
 
-    glob_route: *Http_Route;
-    best_glob_match_count := -1;
-
-    for * routes {
-        if it.path == request.uri {
-            response := it.handler(request);
-            return true, response;
-        }
-
-        if ends_with(it.path, "*") {
-            prefix_length := it.path.count - 1;
-            if prefix_length > best_glob_match_count && request.uri.count >= prefix_length {
-                path := slice(it.path, 0, prefix_length);
-                if starts_with(request.uri, path) {
-                    glob_route = it;
-                    best_glob_match_count = prefix_length;
-                }
-            }
-        }
-    }
-
-    if glob_route != null {
-        response := glob_route.handler(request);
+    route := match_route(routes, request.uri);
+    if route != null {
+        response := route.handler(request);
         return true, response;
     }
 
@@ -75,45 +58,6 @@ patch   :: #bake_arguments add_route(method = .PATCH);
 
 web_socket :: (router: *Http_Router, path: string, handler: Web_Socket_Upgrade_Handler) {
     array_add(*router.web_socket, .{ path = path, handler = handler });
-}
-
-http_router_handle_web_socket :: (server: *Http_Server, router: *Http_Router, request: Http_Request) -> handled: bool {
-    if request.method != .GET return false;
-
-    _, upgrade := get_header(request.headers, "Upgrade");
-    if !equal_nocase(upgrade, "websocket") return false;
-
-    handle :: (route: *Http_Web_Socket_Route) #expand {
-        ok := route.handler(server, request);
-        if !ok {
-            response := bad_request(request);
-            send_response(server, response);
-        }
-
-        `return true;
-    }
-
-    glob_route: *Http_Web_Socket_Route;
-    best_glob_match_count := -1;
-
-    for * router.web_socket {
-        if it.path == request.uri handle(it);
-
-        if ends_with(it.path, "*") {
-            prefix_length := it.path.count - 1;
-            if prefix_length > best_glob_match_count && request.uri.count >= prefix_length {
-                path := slice(it.path, 0, prefix_length);
-                if starts_with(request.uri, path) {
-                    glob_route = it;
-                    best_glob_match_count = prefix_length;
-                }
-            }
-        }
-    }
-
-    if glob_route != null handle(glob_route);
-
-    return false;
 }
 
 add_route :: (router: *Http_Router, method: Http_Method, path: string, handler: Http_Route_Handler) {
@@ -160,4 +104,43 @@ Http_Route :: struct {
 Http_Web_Socket_Route :: struct {
     path:    string;
     handler: Web_Socket_Upgrade_Handler;
+}
+
+#scope_file
+
+handle_web_socket_request :: (server: *Http_Server, router: *Http_Router, request: Http_Request) -> handled: bool, Http_Response {
+    if request.method != .GET return false, .{};
+
+    _, upgrade := get_header(request.headers, "Upgrade");
+    if !equal_nocase(upgrade, "websocket") return false, .{};
+
+    web_socket_route := match_route(router.web_socket, request.uri);
+    if web_socket_route == null return false, .{};
+
+    ok := web_socket_route.handler(server, request);
+    if !ok return true, bad_request(request);
+
+    return true, .{};
+}
+
+match_route :: (routes: [] $T, uri: string) -> *T {
+    glob_route: *T;
+    best_glob_match_count := -1;
+
+    for * routes {
+        if it.path == uri return it;
+
+        if !ends_with(it.path, "*") continue;
+
+        prefix_length := it.path.count - 1;
+        if prefix_length <= best_glob_match_count || uri.count < prefix_length continue;
+
+        path := slice(it.path, 0, prefix_length);
+        if !starts_with(uri, path) continue;
+
+        glob_route = it;
+        best_glob_match_count = prefix_length;
+    }
+
+    return glob_route;
 }
