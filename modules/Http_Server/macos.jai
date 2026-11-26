@@ -149,6 +149,8 @@ Http_Server :: struct {
     tls:     bool;
     ssl_ctx: *LibreSSL.SSL_CTX;
 
+    gzip_stream: ZLib.z_stream;
+
     wake_up_socket: Socket.Socket;
     wake_up_port:   u16;
 }

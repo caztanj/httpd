@@ -7,9 +7,8 @@
 //        macOS:   (RLIMIT_NOFILE - 32) / 2
 //        Linux:   (RLIMIT_NOFILE - 32) / 2
 
-// @Todo: Add gzip support.
-//        If a .gz-version of a static file exists and the client accepts gzip encoding, use it.
-//        If a client support gzip encoding, decide if we should compress the data in memory when sending.
+GZIP_MIN_BODY_SIZE     :: 256;
+GZIP_COMPRESSION_LEVEL :: ZLib.Z_DEFAULT_COMPRESSION;
 
 get_header :: (headers: [] Http_Header, key: string) -> error: bool, string {
     for headers {
@@ -60,7 +59,7 @@ static_file :: (request: Http_Request, directory: string, directory_is_absolute 
     error, path, file_descriptor, file_size := resolve_static_file(absolute_directory, decoded_uri);
     if error return not_found(request);
 
-    return serve_static_file(request, path, file_descriptor, file_size);
+    return serve_static_file(request, path, file_descriptor, file_size, absolute_directory);
 }
 
 text :: (request: Http_Request, text: string, content_type := "text/plain") -> Http_Response {
@@ -286,15 +285,23 @@ send_response :: (server: *Http_Server, response: Http_Response) {
         return;
     }
 
+    request_accepts_gzip := client.request_accepts_gzip;
+    client.request_accepts_gzip = false;
+
+    headers := response.headers;
+    body    := response.body;
+
+    maybe_gzip_response_body(server, response, *headers, *body, request_accepts_gzip);
+
     status_string := http_response_status_to_string(response.status);
 
     total_size := "HTTP/1.1 ".count + status_string.count + "\r\n".count;
 
-    for response.headers {
+    for headers {
         total_size += it.key.count + ": ".count + it.value.count + "\r\n".count;
     }
 
-    total_size += "\r\n".count + response.body.count;
+    total_size += "\r\n".count + body.count;
 
     array_reserve(*client.send_buffer, client.send_buffer.count + total_size);
 
@@ -308,7 +315,7 @@ send_response :: (server: *Http_Server, response: Http_Response) {
     append_to_send_buffer(*client.send_buffer, status_string);
     append_to_send_buffer(*client.send_buffer, "\r\n");
 
-    for response.headers {
+    for headers {
         append_to_send_buffer(*client.send_buffer, it.key);
         append_to_send_buffer(*client.send_buffer, ": ");
         append_to_send_buffer(*client.send_buffer, it.value);
@@ -316,7 +323,7 @@ send_response :: (server: *Http_Server, response: Http_Response) {
     }
 
     append_to_send_buffer(*client.send_buffer, "\r\n");
-    append_to_send_buffer(*client.send_buffer, response.body);
+    append_to_send_buffer(*client.send_buffer, body);
 
     if response.file_descriptor != -1 {
         #if OS == .LINUX || OS == .MACOS {
@@ -359,6 +366,8 @@ shutdown :: (server: *Http_Server) {
     if server.tls {
         LibreSSL.SSL_CTX_free(server.ssl_ctx);
     }
+
+    ZLib.deflateEnd(*server.gzip_stream);
 
     #if OS == .MACOS {
         array_reset(*server.kqueue_changes);
@@ -926,6 +935,7 @@ parse_requests :: (server: *Http_Server, client_id: Socket.Socket) {
     }
 
     client.waiting_for_response = true;
+    client.request_accepts_gzip = accepts_gzip(request.headers);
 
     request.client_id = client_id;
 
@@ -1625,47 +1635,345 @@ is_inside :: (path: string, directory: string) -> bool {
     }
 }
 
-serve_static_file :: (request: Http_Request, path: string, file_descriptor: s32 = -1, known_file_size := -1) -> Http_Response {
+next_split_token :: (remaining: *string, separator: string) -> string {
+    found, token, rest := split_from_left(remaining.*, separator);
+
+    if !found {
+        token = remaining.*;
+        remaining.* = "";
+    } else {
+        remaining.* = rest;
+    }
+
+    return trim(token, " \t");
+}
+
+is_zero_qvalue :: (value: string) -> bool {
+    trimmed := trim(value, " \t");
+    if trimmed.count == 0 return false;
+
+    saw_dot   := false;
+    saw_digit := false;
+
+    for trimmed {
+        if it == "." {
+            if saw_dot return false;
+
+            saw_dot = true;
+        } else if it == "0" {
+            saw_digit = true;
+        } else {
+            return false;
+        }
+    }
+
+    return saw_digit;
+}
+
+has_zero_qvalue_parameter :: (parameters: string) -> bool {
+    remaining := parameters;
+
+    while remaining.count > 0 {
+        parameter := next_split_token(*remaining, ";");
+        if parameter.count == 0 continue;
+
+        has_equals, key, value := split_from_left(parameter, "=");
+        if !has_equals || !equal_nocase(trim(key, " \t"), "q") continue;
+
+        return is_zero_qvalue(value);
+    }
+
+    return false;
+}
+
+parse_accept_encoding_item :: (item: string, state: *Accept_Encoding_State) {
+    has_parameters, coding, parameters := split_from_left(item, ";");
+
+    if !has_parameters {
+        coding = item;
+        parameters = "";
+    }
+
+    coding = trim(coding, " \t");
+    if coding.count == 0 return;
+
+    qvalue_is_zero := has_zero_qvalue_parameter(parameters);
+
+    if equal_nocase(coding, "gzip") || equal_nocase(coding, "x-gzip") {
+        if qvalue_is_zero state.gzip_rejected = true;
+        else              state.gzip_accepted = true;
+    } else if coding == "*" {
+        if qvalue_is_zero state.wildcard_rejected = true;
+        else              state.wildcard_accepted = true;
+    }
+}
+
+accepts_gzip :: (headers: [] Http_Header) -> bool {
+    state: Accept_Encoding_State;
+
+    for headers {
+        if !equal_nocase(it.key, "Accept-Encoding") continue;
+
+        remaining := it.value;
+
+        while remaining.count > 0 {
+            item := next_split_token(*remaining, ",");
+            if item.count == 0 continue;
+
+            parse_accept_encoding_item(item, *state);
+        }
+    }
+
+    if state.gzip_rejected                                 return false;
+    if state.gzip_accepted                                 return true;
+    if state.wildcard_accepted && !state.wildcard_rejected return true;
+
+    return false;
+}
+
+append_vary_accept_encoding :: (headers: *[..] Http_Header) {
+    missing, existing := get_header(headers.*, "Vary");
+
+    if missing {
+        set_header(headers, "Vary", "Accept-Encoding");
+        return;
+    }
+
+    remaining := existing;
+
+    while remaining.count > 0 {
+        token := next_split_token(*remaining, ",");
+        if token == "*" || equal_nocase(token, "Accept-Encoding") return;
+    }
+
+    if trim(existing, " \t").count == 0 {
+        set_header(headers, "Vary", "Accept-Encoding");
+    } else {
+        set_header(headers, "Vary", tprint("%, Accept-Encoding", existing));
+    }
+}
+
+is_compressible_content_type :: (content_type: string) -> bool {
+    has_parameters, mime_type := split_from_left(content_type, ";");
+    if !has_parameters mime_type = content_type;
+
+    mime_type = trim(mime_type, " \t");
+    if mime_type.count == 0 return false;
+
+    if begins_with_nocase(mime_type, "text/") return true;
+    if ends_with_nocase(mime_type, "+json") || ends_with_nocase(mime_type, "+xml") return true;
+
+    if equal_nocase(mime_type, "application/javascript") return true;
+    if equal_nocase(mime_type, "application/js")         return true;
+    if equal_nocase(mime_type, "application/json")       return true;
+    if equal_nocase(mime_type, "application/xml")        return true;
+    if equal_nocase(mime_type, "application/xhtml+xml")  return true;
+    if equal_nocase(mime_type, "application/rss+xml")    return true;
+    if equal_nocase(mime_type, "application/atom+xml")   return true;
+    if equal_nocase(mime_type, "application/wasm")       return true;
+    if equal_nocase(mime_type, "image/svg+xml")          return true;
+    if equal_nocase(mime_type, "image/x-icon")           return true;
+    if equal_nocase(mime_type, "image/bmp")              return true;
+
+    return false;
+}
+
+gzip_compress :: (server: *Http_Server, input: string) -> success: bool, compressed: string {
+    if input.count <= 0 || input.count > 0xFFFF_FFFF return false, "";
+
+    if server.gzip_stream.state == null {
+        server.gzip_stream = .{};
+
+        result := ZLib.deflateInit2_(
+            *server.gzip_stream,
+            cast(s32) GZIP_COMPRESSION_LEVEL,
+            ZLib.Z_DEFLATED,
+            ZLib.MAX_WBITS + 16,
+            8,
+            ZLib.Z_DEFAULT_STRATEGY,
+            ZLib.ZLIB_VERSION.data,
+            cast(s32) size_of(ZLib.z_stream),
+        );
+
+        if result != ZLib.Z_OK {
+            ZLib.deflateEnd(*server.gzip_stream);
+            return false, "";
+        }
+    } else {
+        if ZLib.deflateReset(*server.gzip_stream) != ZLib.Z_OK {
+            ZLib.deflateEnd(*server.gzip_stream);
+            return false, "";
+        }
+    }
+
+    bound := ZLib.deflateBound(*server.gzip_stream, cast(ZLib.uLong) input.count);
+    if bound == 0 || bound > 0xFFFF_FFFF return false, "";
+
+    output := cast(*u8) alloc(cast(s64) bound,, temp);
+
+    server.gzip_stream.next_in   = input.data;
+    server.gzip_stream.avail_in  = cast(ZLib.uInt) input.count;
+    server.gzip_stream.next_out  = output;
+    server.gzip_stream.avail_out = cast(ZLib.uInt) bound;
+
+    result := ZLib.deflate(*server.gzip_stream, ZLib.Z_FINISH);
+
+    if result != ZLib.Z_STREAM_END {
+        ZLib.deflateEnd(*server.gzip_stream);
+        return false, "";
+    }
+
+    compressed_count := cast(int) server.gzip_stream.total_out;
+
+    return true, string.{ data = output, count = compressed_count };
+}
+
+maybe_gzip_response_body :: (server: *Http_Server, response: Http_Response, headers: *[..] Http_Header, body: *string, request_accepts_gzip: bool) {
+    if response.file_descriptor != -1 || response.file.handle return;
+    if body.count < GZIP_MIN_BODY_SIZE                       return;
+
+    encoding_missing := get_header(headers.*, "Content-Encoding");
+    if !encoding_missing return;
+
+    type_missing, content_type := get_header(headers.*, "Content-Type");
+    if type_missing || !is_compressible_content_type(content_type) return;
+
+    append_vary_accept_encoding(headers);
+
+    if !request_accepts_gzip return;
+
+    success, compressed := gzip_compress(server, body.*);
+    if !success || compressed.count >= body.count return;
+
+    body.* = compressed;
+
+    set_header(headers, "Content-Encoding", "gzip");
+    set_header(headers, "Content-Length", tprint("%", compressed.count));
+}
+
+try_open_gzip_sibling :: (path: string, absolute_directory: string) -> found: bool, file_descriptor: s32, file: File, length: int {
+    gzip_path := tprint("%.gz", path);
+
+    #if OS == .LINUX || OS == .MACOS {
+        file_descriptor := POSIX.open(temp_c_string(gzip_path), POSIX.O_RDONLY | POSIX.O_NOFOLLOW);
+        if file_descriptor != -1 {
+            stats: POSIX.stat_t;
+            if POSIX.fstat(file_descriptor, *stats) == 0 && POSIX.S_ISREG(stats.st_mode) {
+                return true, file_descriptor, .{}, cast(int) stats.st_size;
+            }
+
+            POSIX.close(file_descriptor);
+            return false, -1, .{}, -1;
+        }
+
+        if POSIX.errno() == POSIX.ELOOP && absolute_directory.count > 0 {
+            error, _, resolved_file_descriptor, stats := open_resolved_static_file(gzip_path, absolute_directory);
+
+            if !error {
+                if POSIX.S_ISREG(stats.st_mode) {
+                    return true, resolved_file_descriptor, .{}, cast(int) stats.st_size;
+                }
+
+                POSIX.close(resolved_file_descriptor);
+            }
+        }
+
+        return false, -1, .{}, -1;
+    } else {
+        if is_directory(gzip_path) || !file_exists(gzip_path) return false, -1, .{}, -1;
+
+        if absolute_directory.count > 0 {
+            resolved_gzip, success := resolve_path(gzip_path);
+            if !success || !is_inside(resolved_gzip, absolute_directory) return false, -1, .{}, -1;
+
+            gzip_path = resolved_gzip;
+        }
+
+        gzip_file, success := file_open(gzip_path);
+        if !success return false, -1, .{}, -1;
+
+        gzip_length, length_ok := file_length(gzip_file);
+
+        if !length_ok {
+            file_close(*gzip_file);
+            return false, -1, .{}, -1;
+        }
+
+        return true, -1, gzip_file, gzip_length;
+    }
+}
+
+serve_static_file :: (request: Http_Request, path: string, file_descriptor: s32 = -1, known_file_size := -1, absolute_directory := "") -> Http_Response {
     error, range := get_header(request.headers, "Range");
     if !error return serve_static_file_range(request, path, range, file_descriptor, known_file_size);
 
-    return serve_entire_static_file(request, path, file_descriptor, known_file_size);
+    return serve_entire_static_file(request, path, file_descriptor, known_file_size, absolute_directory);
 }
 
-serve_entire_static_file :: (request: Http_Request, path: string, file_descriptor: s32 = -1, known_file_size := -1) -> Http_Response {
+serve_entire_static_file :: (request: Http_Request, path: string, file_descriptor: s32 = -1, known_file_size := -1, absolute_directory := "") -> Http_Response {
     response: Http_Response;
     response.client_id = request.client_id;
     response.status    = .OK;
 
-    set_header(*response.headers, "Accept-Ranges", "bytes");
-
     content_type := get_content_type_from_extension(path);
     set_header(*response.headers, "Content-Type", content_type);
 
-    length := known_file_size;
+    selected_file_descriptor := file_descriptor;
+    length                   := known_file_size;
+    is_gzipped               := false;
 
-    if file_descriptor != -1 {
+    file: File;
+
+    if accepts_gzip(request.headers) && !ends_with_nocase(path, ".gz") {
+        gzip_found, gzip_file_descriptor, gzip_file, gzip_length := try_open_gzip_sibling(path, absolute_directory);
+
+        if gzip_found {
+            #if OS == .LINUX || OS == .MACOS {
+                if selected_file_descriptor != -1 POSIX.close(selected_file_descriptor);
+            }
+
+            selected_file_descriptor = gzip_file_descriptor;
+            file                     = gzip_file;
+            length                   = gzip_length;
+            is_gzipped               = true;
+
+            set_header(*response.headers, "Content-Encoding", "gzip");
+            append_vary_accept_encoding(*response.headers);
+        }
+    }
+
+    if !is_gzipped {
+        set_header(*response.headers, "Accept-Ranges", "bytes");
+    }
+
+    if selected_file_descriptor != -1 {
         if length == 0 {
             #if OS == .LINUX || OS == .MACOS {
-                POSIX.close(file_descriptor);
+                POSIX.close(selected_file_descriptor);
             }
         } else {
-            response.file_descriptor = file_descriptor;
+            response.file_descriptor = selected_file_descriptor;
         }
-    } else {
-        file, success := file_open(path);
-        if !success return internal_server_error(request);
-
-        length, success = file_length(file);
-        if !success {
-            file_close(*file);
-            return internal_server_error(request);
-        }
-
+    } else if file.handle {
         if length == 0 {
             file_close(*file);
         } else {
             response.file = file;
+        }
+    } else {
+        opened_file, success := file_open(path);
+        if !success return internal_server_error(request);
+
+        length, success = file_length(opened_file);
+        if !success {
+            file_close(*opened_file);
+            return internal_server_error(request);
+        }
+
+        if length == 0 {
+            file_close(*opened_file);
+        } else {
+            response.file = opened_file;
         }
     }
 
@@ -1846,6 +2154,14 @@ Http_Client :: struct {
     is_notifying_when_sendable: bool;
     waiting_for_response:       bool;
     is_in_pending_reads:        bool;
+    request_accepts_gzip:       bool;
+}
+
+Accept_Encoding_State :: struct {
+    gzip_accepted:     bool;
+    gzip_rejected:     bool;
+    wildcard_accepted: bool;
+    wildcard_rejected: bool;
 }
 
 #insert -> string {
@@ -1974,6 +2290,7 @@ HEADER_KEY_ALLOWED_CHARS: [256] bool;
 
 Socket   :: #import "Socket";
 LibreSSL :: #import,dir "../LibreSSL";
+ZLib     :: #import,dir "../ZLib";
 
 #if OS == .LINUX {
     #load "linux.jai";

@@ -9,8 +9,9 @@ These modules have been developed:
 - Html_Template - HTML templating engine
 - Http_Server - The HTTP server module
 - LibreSSL - Bindings to LibreSSL
+- ZLib - Bindings to ZLib
 
-These modules can be used in other projects but the Http_Server module depends on the LibreSSL module.
+These modules can be used in other projects but the Http_Server module depends on the LibreSSL and ZLib modules.
 
 ## Features
 
@@ -18,6 +19,7 @@ These modules can be used in other projects but the Http_Server module depends o
 - Web Sockets
 - SSE
 - TLS
+- Gzip
 
 ## Compiling
 
@@ -25,11 +27,14 @@ These modules can be used in other projects but the Http_Server module depends o
 cd modules/LibreSSL
 jai build.jai
 jai generate.jai
+cd ../ZLib
+jai build.jai
+jai generate.jai
 cd ../..
 jai first.jai - release
 ```
 
-`cmake` and `ninja` must be installed for compiling LibreSSL.
+`cmake` and `ninja` must be installed for compiling LibreSSL and ZLib.
 
 ## Cross Compiling to Linux ARM64
 
