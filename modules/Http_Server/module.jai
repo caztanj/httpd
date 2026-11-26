@@ -44,25 +44,11 @@ set_header :: (headers: *[..] Http_Header, key: string, value: string) {
     array_add(headers, header);
 }
 
-// @Todo: This procedure is messy. Clean it up.
 static_file :: (request: Http_Request, directory: string, directory_is_absolute := false) -> Http_Response {
     push_allocator(temp);
 
     decoded_uri := percent_decode(request.uri);
     if contains(decoded_uri, "\0") return bad_request(request);
-
-    resolve_path :: (path: string) -> string, success: bool {
-        #if OS == .LINUX || OS == .MACOS {
-            buffer: [4096] u8;
-            result := POSIX.realpath(temp_c_string(path), buffer.data);
-            if result == null return "", false;
-
-            return copy_temporary_string(to_string(buffer.data)), true;
-        } else {
-            absolute_path, success := get_absolute_path(path);
-            return absolute_path, success;
-        }
-    }
 
     absolute_directory := directory;
     if !directory_is_absolute {
@@ -71,105 +57,10 @@ static_file :: (request: Http_Request, directory: string, directory_is_absolute 
         if !success return internal_server_error(request);
     }
 
-    path := join(absolute_directory, "/", decoded_uri);
+    error, path, file_descriptor, file_size := resolve_static_file(absolute_directory, decoded_uri);
+    if error return not_found(request);
 
-    is_inside :: (path: string, directory: string) -> bool {
-        if !starts_with(path, directory)                           return false;
-        if path.count == directory.count                           return true;
-        if ends_with(directory, "/") || ends_with(directory, "\\") return true;
-
-        return path[directory.count] == "/" || path[directory.count] == "\\";
-    }
-
-    #if OS == .LINUX || OS == .MACOS {
-        relative_uri := trim_left(decoded_uri, "/");
-        if relative_uri.count == 0 relative_uri = "index.html";
-
-        is_single_segment := !contains(relative_uri, "/") && !contains(relative_uri, "\\") && relative_uri != "." && relative_uri != "..";
-        if is_single_segment {
-            candidate_path := join(absolute_directory, "/", relative_uri);
-            fd := POSIX.open(temp_c_string(candidate_path), POSIX.O_RDONLY | POSIX.O_NOFOLLOW);
-            if fd != -1 {
-                stats: POSIX.stat_t;
-                result := POSIX.fstat(fd, *stats);
-                if result == 0 && POSIX.S_ISREG(stats.st_mode) {
-                    file_size := cast(int) stats.st_size;
-
-                    error, range := get_header(request.headers, "Range");
-                    if !error return serve_static_file_range(request, candidate_path, fd, file_size);
-
-                    return serve_entire_static_file(request, candidate_path, fd, file_size);
-                }
-
-                POSIX.close(fd);
-                if result != 0 || !POSIX.S_ISDIR(stats.st_mode) return not_found(request);
-            } else if POSIX.errno() != POSIX.ELOOP {
-                return not_found(request);
-            }
-        }
-
-        absolute_path, success := resolve_path(path);
-        if !success return not_found(request);
-        if !is_inside(absolute_path, absolute_directory) return not_found(request);
-
-        fd := POSIX.open(temp_c_string(absolute_path), POSIX.O_RDONLY);
-        if fd == -1 return not_found(request);
-
-        stats: POSIX.stat_t;
-        result := POSIX.fstat(fd, *stats);
-        if result != 0 {
-            POSIX.close(fd);
-            return not_found(request);
-        }
-
-        if POSIX.S_ISDIR(stats.st_mode) {
-            POSIX.close(fd);
-
-            index_path := tprint("%/index.html", absolute_path);
-            absolute_path, success = resolve_path(index_path);
-            if !success return not_found(request);
-            if !is_inside(absolute_path, absolute_directory) return not_found(request);
-
-            fd = POSIX.open(temp_c_string(absolute_path), POSIX.O_RDONLY);
-            if fd == -1 return not_found(request);
-
-            result = POSIX.fstat(fd, *stats);
-            if result != 0 || !POSIX.S_ISREG(stats.st_mode) {
-                POSIX.close(fd);
-                return not_found(request);
-            }
-        } else if !POSIX.S_ISREG(stats.st_mode) {
-            POSIX.close(fd);
-            return not_found(request);
-        }
-
-        file_size := cast(int) stats.st_size;
-
-        error, range := get_header(request.headers, "Range");
-        if !error return serve_static_file_range(request, absolute_path, fd, file_size);
-
-        return serve_entire_static_file(request, absolute_path, fd, file_size);
-    } else {
-        path_is_directory, success := is_directory(path);
-        if !success return not_found(request);
-
-        if path_is_directory {
-            index_path := tprint("%/index.html", path);
-            if file_exists(index_path) path = index_path;
-            else                       return not_found(request);
-        }
-
-        absolute_path: string;
-        absolute_path, success = resolve_path(path);
-        if !success return not_found(request);
-
-        if !is_inside(absolute_path, absolute_directory) return not_found(request);
-
-        error, range := get_header(request.headers, "Range");
-        if !error return serve_static_file_range(request, absolute_path);
-
-        return serve_entire_static_file(request, absolute_path);
-    }
+    return serve_static_file(request, path, file_descriptor, file_size);
 }
 
 text :: (request: Http_Request, text: string, content_type := "text/plain") -> Http_Response {
@@ -1616,6 +1507,131 @@ parse_range :: (header: string) -> error: bool, start: int, end: int {
     return false, start_int, end_int;
 }
 
+resolve_path :: (path: string) -> string, success: bool {
+    #if OS == .LINUX || OS == .MACOS {
+        buffer: [4096] u8;
+        result := POSIX.realpath(temp_c_string(path), buffer.data);
+        if result == null return "", false;
+
+        return copy_temporary_string(to_string(buffer.data)), true;
+    } else {
+        absolute_path, success := get_absolute_path(path);
+        return absolute_path, success;
+    }
+}
+
+is_inside :: (path: string, directory: string) -> bool {
+    if !starts_with(path, directory)                           return false;
+    if path.count == directory.count                           return true;
+    if ends_with(directory, "/") || ends_with(directory, "\\") return true;
+
+    return path[directory.count] == "/" || path[directory.count] == "\\";
+}
+
+#if OS == .LINUX || OS == .MACOS {
+    Static_File_Fast_Path_Result :: enum {
+        FOUND;
+        FALLBACK;
+        NOT_FOUND;
+    }
+
+    try_open_single_segment_static_file :: (absolute_directory: string, decoded_uri: string) -> Static_File_Fast_Path_Result, path: string, fd: s32, file_size: int {
+        relative_uri := trim_left(decoded_uri, "/");
+        if relative_uri.count == 0 relative_uri = "index.html";
+
+        is_single_segment := !contains(relative_uri, "/") && !contains(relative_uri, "\\") && relative_uri != "." && relative_uri != "..";
+        if !is_single_segment return .FALLBACK, "", -1, -1;
+
+        candidate_path := join(absolute_directory, "/", relative_uri);
+        fd := POSIX.open(temp_c_string(candidate_path), POSIX.O_RDONLY | POSIX.O_NOFOLLOW);
+        if fd == -1 {
+            if POSIX.errno() == POSIX.ELOOP return .FALLBACK, "", -1, -1;
+            return .NOT_FOUND, "", -1, -1;
+        }
+
+        stats: POSIX.stat_t;
+        result := POSIX.fstat(fd, *stats);
+        if result == 0 && POSIX.S_ISREG(stats.st_mode) {
+            return .FOUND, candidate_path, fd, cast(int) stats.st_size;
+        }
+
+        POSIX.close(fd);
+        if result == 0 && POSIX.S_ISDIR(stats.st_mode) return .FALLBACK, "", -1, -1;
+
+        return .NOT_FOUND, "", -1, -1;
+    }
+
+    open_resolved_static_file :: (path: string, absolute_directory: string) -> error: bool, resolved_path: string, fd: s32, stats: POSIX.stat_t {
+        resolved_path, success := resolve_path(path);
+        if !success return true, "", -1, .{};
+        if !is_inside(resolved_path, absolute_directory) return true, "", -1, .{};
+
+        fd := POSIX.open(temp_c_string(resolved_path), POSIX.O_RDONLY);
+        if fd == -1 return true, "", -1, .{};
+
+        stats: POSIX.stat_t;
+        if POSIX.fstat(fd, *stats) != 0 {
+            POSIX.close(fd);
+            return true, "", -1, .{};
+        }
+
+        return false, resolved_path, fd, stats;
+    }
+
+    resolve_static_file :: (absolute_directory: string, decoded_uri: string) -> error: bool, path: string, file_descriptor: s32, file_size: int {
+        fast_result, fast_path, fast_fd, fast_size := try_open_single_segment_static_file(absolute_directory, decoded_uri);
+        if fast_result == .FOUND     return false, fast_path, fast_fd, fast_size;
+        if fast_result == .NOT_FOUND return true, "", -1, -1;
+
+        path := join(absolute_directory, "/", decoded_uri);
+        error, resolved_path, fd, stats := open_resolved_static_file(path, absolute_directory);
+        if error return true, "", -1, -1;
+
+        if POSIX.S_ISDIR(stats.st_mode) {
+            POSIX.close(fd);
+
+            index_path := tprint("%/index.html", resolved_path);
+            error, resolved_path, fd, stats = open_resolved_static_file(index_path, absolute_directory);
+            if error return true, "", -1, -1;
+        }
+
+        if !POSIX.S_ISREG(stats.st_mode) {
+            POSIX.close(fd);
+            return true, "", -1, -1;
+        }
+
+        return false, resolved_path, fd, cast(int) stats.st_size;
+    }
+} else {
+    resolve_static_file :: (absolute_directory: string, decoded_uri: string) -> error: bool, path: string, file_descriptor: s32, file_size: int {
+        path := join(absolute_directory, "/", decoded_uri);
+
+        path_is_directory, success := is_directory(path);
+        if !success return true, "", -1, -1;
+
+        if path_is_directory {
+            index_path := tprint("%/index.html", path);
+            if !file_exists(index_path) return true, "", -1, -1;
+            path = index_path;
+        }
+
+        absolute_path: string;
+        absolute_path, success = resolve_path(path);
+        if !success return true, "", -1, -1;
+
+        if !is_inside(absolute_path, absolute_directory) return true, "", -1, -1;
+
+        return false, absolute_path, -1, -1;
+    }
+}
+
+serve_static_file :: (request: Http_Request, path: string, file_descriptor: s32 = -1, known_file_size := -1) -> Http_Response {
+    error, range := get_header(request.headers, "Range");
+    if !error return serve_static_file_range(request, path, range, file_descriptor, known_file_size);
+
+    return serve_entire_static_file(request, path, file_descriptor, known_file_size);
+}
+
 serve_entire_static_file :: (request: Http_Request, path: string, file_descriptor: s32 = -1, known_file_size := -1) -> Http_Response {
     response: Http_Response;
     response.client_id = request.client_id;
@@ -1661,7 +1677,7 @@ serve_entire_static_file :: (request: Http_Request, path: string, file_descripto
     return response;
 }
 
-serve_static_file_range :: (request: Http_Request, path: string, file_descriptor: s32 = -1, known_file_size := -1) -> Http_Response {
+serve_static_file_range :: (request: Http_Request, path: string, range: string, file_descriptor: s32 = -1, known_file_size := -1) -> Http_Response {
     close_file :: (file_descriptor: s32, file: *File) {
         #if OS == .LINUX || OS == .MACOS {
             if file_descriptor != -1 POSIX.close(file_descriptor);
@@ -1692,13 +1708,7 @@ serve_static_file_range :: (request: Http_Request, path: string, file_descriptor
         }
     }
 
-    error, range := get_header(request.headers, "Range");
-    if error {
-        close_file(file_descriptor, *file);
-        return internal_server_error(request);
-    }
-
-    error=, start, end := parse_range(range);
+    error, start, end := parse_range(range);
     if error {
         close_file(file_descriptor, *file);
         return bad_request(request);
