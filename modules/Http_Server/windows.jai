@@ -168,3 +168,7 @@ do_not_notify_when_sendable :: (server: *Http_Server, client: *Http_Client) -> e
 
     return false;
 }
+
+log_system_error :: (loc := #caller_location) {
+    // @Todo
+}

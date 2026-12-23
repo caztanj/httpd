@@ -1,9 +1,15 @@
 init :: (server: *Http_Server, port: u16, address := "127.0.0.1", tls := false, certificate_file := "", private_key_file := "", threads := 1) -> error: bool {
     server.kqueue = Macos.kqueue();
-    if server.kqueue == -1 return true;
+    if server.kqueue == -1 {
+        log_system_error();
+        return true;
+    }
 
     error := create_and_bind_listening_socket(server, address, port);
-    if error return true;
+    if error {
+        log_system_error();
+        return true;
+    }
 
     event: Macos.Kevent64;
     event.ident = xx server.listening_socket;
@@ -197,3 +203,16 @@ do_not_notify_when_sendable :: (server: *Http_Server, client: *Http_Client) -> e
 
     return false;
 }
+
+log_system_error :: (loc := #caller_location) {
+    strerror :: (errnum: s32) -> *u8 #foreign libc;
+
+    errno := POSIX.errno();
+    error := strerror(errno);
+
+    log_error(to_string(error), loc = loc);
+}
+
+#scope_file
+
+libc :: #system_library "libc";

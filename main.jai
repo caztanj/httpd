@@ -127,6 +127,12 @@ event_loop :: (server: *Http_Server) {
 
 logger :: (message: string, data: *void, info: Log_Info) {
     if arguments.quiet return;
+
+    if info.common_flags & .ERROR {
+        print("%:%:%: %\n", info.location.fully_pathed_filename, info.location.line_number, info.location.character_number, message);
+        return;
+    }
+
     default_logger(message, data, info);
 }
 

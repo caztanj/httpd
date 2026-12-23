@@ -2,17 +2,26 @@ init :: (server: *Http_Server, port: u16, address := "127.0.0.1", tls := false, 
     POSIX.signal(POSIX.SIGPIPE, POSIX.SIG_IGN);
 
     server.epoll_queue = Linux.epoll_create1(0);
-    if server.epoll_queue == -1 return true;
+    if server.epoll_queue == -1 {
+        log_system_error();
+        return true;
+    }
 
     error := create_and_bind_listening_socket(server, address, port);
-    if error return true;
+    if error {
+        log_system_error();
+        return true;
+    }
 
     event: Linux.epoll_event;
     event.events = Linux.EPOLLET | Linux.EPOLLIN;
     event.data.fd = server.listening_socket;
 
     result := Linux.epoll_ctl(server.epoll_queue, .ADD, server.listening_socket, *event);
-    if result == -1 return true;
+    if result == -1 {
+        log_system_error();
+        return true;
+    }
 
     if tls {
         server.ssl_ctx = create_ssl_context();
@@ -183,6 +192,15 @@ do_not_notify_when_sendable :: (server: *Http_Server, client: *Http_Client) -> e
 }
 
 linux_sendfile :: (out_fd: s32, in_fd: s32, offset: *s64, count: u64) -> s64 #foreign libc "sendfile";
+
+log_system_error :: (loc := #caller_location) {
+    strerror :: (errnum: s32) -> *u8 #foreign libc;
+
+    errno := POSIX.errno();
+    error := strerror(errno);
+
+    log_error(to_string(error), loc = loc);
+}
 
 #scope_file
 
