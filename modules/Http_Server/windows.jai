@@ -55,7 +55,10 @@ http_server_poll :: (server: *Http_Server, peek := false) -> error: bool, [] Htt
     if peek || server.events.count > 0 timeout = 0;
 
     number_of_events := Socket.WSAPoll(server.wsapollfds.data, xx server.wsapollfds.count, xx timeout);
-    if number_of_events == Socket.SOCKET_ERROR return true, .[];
+    if number_of_events == Socket.SOCKET_ERROR {
+        log_system_error();
+        return true, .[];
+    }
 
     ERROR_EVENTS :: Socket.POLLPRI | Socket.POLLHUP | Socket.POLLERR | Socket.POLLNVAL;
 
