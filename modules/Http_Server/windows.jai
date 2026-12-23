@@ -25,6 +25,7 @@ init :: (server: *Http_Server, port: u16, address := "127.0.0.1", tls := false, 
     configure_max_clients(server, threads);
 
     server.tls = tls;
+
     return false;
 }
 
