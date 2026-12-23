@@ -204,15 +204,6 @@ do_not_notify_when_sendable :: (server: *Http_Server, client: *Http_Client) -> e
     return false;
 }
 
-log_system_error :: (loc := #caller_location) {
-    strerror :: (errnum: s32) -> *u8 #foreign libc;
-
-    errno := POSIX.errno();
-    error := strerror(errno);
-
-    log_error(to_string(error), loc = loc);
-}
-
 #scope_file
 
 libc :: #system_library "libc";

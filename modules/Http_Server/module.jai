@@ -2242,6 +2242,11 @@ get_content_type_from_extension :: (path: string) -> string {
     return "application/octet-stream";
 }
 
+log_system_error :: (loc := #caller_location) {
+    code, message := get_error_value_and_string();
+    log_error("% (code %)", message, code, loc = loc);
+}
+
 Parse_Status :: enum {
     ERROR;
     INCOMPLETE;
@@ -2418,6 +2423,7 @@ HEADER_KEY_ALLOWED_CHARS: [256] bool;
 #import "Hash_Table";
 #import "Math";
 #import "String";
+#import "System";
 #import "Unicode";
 
 Socket   :: #import "Socket";
