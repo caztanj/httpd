@@ -8,10 +8,7 @@ init :: (server: *Http_Server, port: u16, address := "127.0.0.1", tls := false, 
     }
 
     error := create_and_bind_listening_socket(server, address, port);
-    if error {
-        log_system_error();
-        return true;
-    }
+    if error return true;
 
     event: Linux.epoll_event;
     event.events = Linux.EPOLLET | Linux.EPOLLIN;

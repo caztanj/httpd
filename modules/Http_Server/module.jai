@@ -1340,12 +1340,16 @@ create_and_bind_listening_socket :: (server: *Http_Server, address: string, port
 
     if Socket.inet_pton(Socket.AF_INET, c_ip, *ipv4) == 1 {
         socket = Socket.socket(Socket.AF_INET, .SOCK_STREAM, Socket.IPPROTO.IPPROTO_TCP);
-        if socket == Socket.INVALID_SOCKET return true;
+        if socket == Socket.INVALID_SOCKET {
+            log_system_error();
+            return true;
+        }
 
         #if OS == .LINUX || OS == .MACOS {
             options: s32 = 1;
             result := Socket.setsockopt(socket, Socket.SOL_SOCKET, Socket.SO_REUSEPORT, *options, size_of(type_of(options)));
             if result == -1 {
+                log_system_error();
                 Socket.close_and_reset(*socket);
                 return true;
             }
@@ -1358,16 +1362,21 @@ create_and_bind_listening_socket :: (server: *Http_Server, address: string, port
         }
 
         if result != 0 {
+            log_system_error();
             Socket.close_and_reset(*socket);
             return true;
         }
     } else if Socket.inet_pton(Socket.AF_INET6, c_ip, ipv6.data) == 1 {
         socket = Socket.socket(Socket.AF_INET6, .SOCK_STREAM, Socket.IPPROTO.IPPROTO_TCP);
-        if socket == Socket.INVALID_SOCKET return true;
+        if socket == Socket.INVALID_SOCKET {
+            log_system_error();
+            return true;
+        }
 
         v6_only: s32 = 0;
         result := Socket.setsockopt(socket, xx Socket.IPPROTO.IPPROTO_IPV6, Socket.IPV6_V6ONLY, xx *v6_only, size_of(type_of(v6_only)));
         if result == -1 {
+            log_system_error();
             Socket.close_and_reset(*socket);
             return true;
         }
@@ -1376,6 +1385,7 @@ create_and_bind_listening_socket :: (server: *Http_Server, address: string, port
             options: s32 = 1;
             result = Socket.setsockopt(socket, Socket.SOL_SOCKET, Socket.SO_REUSEPORT, *options, size_of(type_of(options)));
             if result == -1 {
+                log_system_error();
                 Socket.close_and_reset(*socket);
                 return true;
             }
@@ -1383,6 +1393,7 @@ create_and_bind_listening_socket :: (server: *Http_Server, address: string, port
 
         result = Socket.bind(socket, ipv6, port);
         if result != 0 {
+            log_system_error();
             Socket.close_and_reset(*socket);
             return true;
         }
@@ -1395,12 +1406,14 @@ create_and_bind_listening_socket :: (server: *Http_Server, address: string, port
 
     result := Socket.listen(socket, Socket.SOMAXCONN);
     if result != 0 {
+        log_system_error();
         Socket.close_and_reset(*socket);
         return true;
     }
 
     success := Socket.set_blocking(socket, false);
     if !success {
+        log_system_error();
         Socket.close_and_reset(*socket);
         return true;
     }
