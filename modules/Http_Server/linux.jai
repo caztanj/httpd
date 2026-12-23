@@ -71,7 +71,10 @@ http_server_poll :: (server: *Http_Server, peek := false) -> error: bool, [] Htt
 
     epoll_events: [1024] Linux.epoll_event;
     number_of_events := Linux.epoll_wait(server.epoll_queue, epoll_events.data, epoll_events.count, xx timeout);
-    if number_of_events == -1 return true, .[];
+    if number_of_events == -1 {
+        log_system_error();
+        return true, .[];
+    }
 
     for i: 0..number_of_events - 1 {
         event := epoll_events[i];

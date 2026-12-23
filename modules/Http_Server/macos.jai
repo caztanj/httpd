@@ -82,7 +82,10 @@ http_server_poll :: (server: *Http_Server, peek := false) -> error: bool, [] Htt
         0,
         ifx timeout == -1 && !peek null else *timespec
     );
-    if number_of_events == -1 return true, .[];
+    if number_of_events == -1 {
+        log_system_error();
+        return true, .[];
+    }
 
     array_reset_keeping_memory(*server.kqueue_changes);
 
