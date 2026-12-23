@@ -156,7 +156,10 @@ add_to_queue :: (server: *Http_Server, client: *Http_Client) -> error: bool {
     event.data.fd = client.client_id;
 
     result := Linux.epoll_ctl(server.epoll_queue, .ADD, client.client_id, *event);
-    if result == -1 return true;
+    if result == -1 {
+        log_system_error();
+        return true;
+    }
 
     return false;
 }
@@ -169,7 +172,10 @@ notify_when_sendable :: (server: *Http_Server, client: *Http_Client) -> error: b
     event.data.fd = client.client_id;
 
     result := Linux.epoll_ctl(server.epoll_queue, .MOD, client.client_id, *event);
-    if result == -1 return true;
+    if result == -1 {
+        log_system_error();
+        return true;
+    }
 
     client.is_notifying_when_sendable = true;
 
@@ -184,7 +190,10 @@ do_not_notify_when_sendable :: (server: *Http_Server, client: *Http_Client) -> e
     event.data.fd = client.client_id;
 
     result := Linux.epoll_ctl(server.epoll_queue, .MOD, client.client_id, *event);
-    if result == -1 return true;
+    if result == -1 {
+        log_system_error();
+        return true;
+    }
 
     client.is_notifying_when_sendable = false;
 
